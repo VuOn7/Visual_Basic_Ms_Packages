@@ -4,6 +4,11 @@ Option Explicit
 ' CitationLinker - makes every in-text citation a clickable link to its
 ' entry in the reference list (Microsoft Word, Windows and Mac).
 '
+' Version 1.1.0 (December 2026)
+' Copyright (C) 2025-2026 VuOn7
+' Free software under the GNU General Public License v3.0, without any
+' warranty. See the LICENSE file or <https://www.gnu.org/licenses/>.
+'
 ' Citation tools : Mendeley Cite add-in, Mendeley Desktop plugin, Zotero,
 '                  EndNote, Word's own References tab, or typed by hand.
 ' Styles         : NUMBERED    IEEE [1], [1]-[3], [2, 5-7], [4, p. 12],
@@ -12,6 +17,8 @@ Option Explicit
 '                  AUTHOR-DATE APA, Harvard, Chicago ... incl. 2020a/2020b,
 '                              n.d., "in press", "Smith (2020)",
 '                              "(Smith, 2019, 2020; Lee & Kim, 2021)"
+'                  If a citation fits several references, or none, it is
+'                  left unlinked and listed at the end - never guessed.
 '
 ' HOW TO USE
 '   1. Finish citing first and keep a backup copy. If Mendeley refreshes
@@ -40,9 +47,26 @@ Private Type BibEntry
     Used As Long       ' characters taken by that number
     Raw As String      ' full entry text
     Text As String     ' entry text used for matching
-    Low As String      ' lower-case Text
+    Low As String      ' lower-case Text without web addresses
+    Auth As String     ' lower-case author part (text before the year)
+    Pub As String      ' publication year, if YearSure
+    YearSure As Boolean ' the year directly follows the authors
+    Authors As Long    ' 1, 2, 3 = three or more, 0 = unknown
     Bm As String       ' bookmark name
 End Type
+
+' Names found in a citation, and what stood in front of each one
+Private Type CiteNames
+    N As Long
+    Nm(1 To 40) As String
+    How(1 To 40) As Long
+    EtAl As Boolean
+End Type
+Private Const HOW_FIRST As Long = 1     ' first name
+Private Const HOW_COMMA As Long = 2     ' "Smith, Lee"
+Private Const HOW_AND As Long = 3       ' "Smith & Lee"
+Private Const HOW_NEXT As Long = 4      ' "World Bank", "Ministry of Health"
+Private Const HOW_WORD As Long = 5      ' "cited in Lee"
 
 Private bib() As BibEntry
 Private bibCount As Long
@@ -51,6 +75,8 @@ Private gDoc As Document
 Private linkCount As Long
 Private missCount As Long
 Private missList As String
+Private cits() As Range          ' citations made by a reference manager
+Private citCount As Long
 
 '===========================================================================
 '  PUBLIC MACROS
@@ -59,7 +85,7 @@ Public Sub LinkCitations()
     Dim bibRng As Range, trackWas As Boolean, found As Long, msg As String
 
     Set gDoc = ActiveDocument
-    linkCount = 0: missCount = 0: missList = "": bibCount = 0
+    linkCount = 0: missCount = 0: missList = "": bibCount = 0: citCount = 0
     trackWas = gDoc.TrackRevisions
 
     On Error Resume Next
@@ -88,7 +114,7 @@ Public Sub LinkCitations()
     BookmarkEntries
 
     found = LinkManagedCitations(bibRng)
-    If found = 0 Then found = LinkTypedCitations(bibRng)
+    found = found + LinkTypedCitations(bibRng, found > 0)
 
     If linkCount = 0 Then
         msg = "Found " & bibCount & " references but no citations I could link." & vbCr & _
@@ -98,7 +124,7 @@ Public Sub LinkCitations()
               IIf(bibNumbered, "numbered", "author-date") & " style)."
     End If
     If missCount > 0 Then
-        msg = msg & vbCr & vbCr & missCount & " citation(s) had no matching reference:" & missList
+        msg = msg & vbCr & vbCr & missCount & " citation(s) not linked, please check:" & missList
         If missCount > 10 Then msg = msg & vbCr & "  ..."
     End If
     msg = msg & vbCr & vbCr & "Ctrl+Click (Mac: Cmd+Click) a citation to jump to its reference."
@@ -118,11 +144,23 @@ Fail:
 End Sub
 
 Public Sub RemoveCitationLinks()
+    Dim trackWas As Boolean, msg As String
+
     Set gDoc = ActiveDocument
+    trackWas = gDoc.TrackRevisions
+    On Error GoTo Fail
     Application.ScreenUpdating = False
+    gDoc.TrackRevisions = False                    ' otherwise removals show up as edits
     RemoveLinksCore
+    msg = "Citation links removed."
+Finish:
+    gDoc.TrackRevisions = trackWas
     Application.ScreenUpdating = True
-    MsgBox "Citation links removed.", vbInformation, "Citation Linker"
+    MsgBox msg, vbInformation, "Citation Linker"
+    Exit Sub
+Fail:
+    msg = "Stopped because of an error: " & Err.Description
+    Resume Finish
 End Sub
 
 '===========================================================================
@@ -284,10 +322,133 @@ Private Sub FinishEntries()
     End If
 
     For i = 1 To bibCount
-        bib(i).Low = LCase$(bib(i).Text)
         bib(i).Bm = BM_PREFIX & Format$(i, "0000")
+        ReadAuthorsAndYear bib(i)
     Next
 End Sub
+
+' Splits an entry into authors and publication year. A year in a DOI, a web
+' address, a title or a page range must never count as the publication year.
+Private Sub ReadAuthorsAndYear(b As BibEntry)
+    Dim s As String, yPos() As Long, yLen() As Long, yKey() As String
+    Dim ny As Long, q As Long, before As String
+
+    s = PlainText(DropLinks(b.Text))
+    b.Low = LCase$(s)
+    b.Auth = "": b.Pub = "": b.YearSure = False: b.Authors = 0
+
+    ny = FindYears(s, yPos, yLen, yKey)
+    If ny = 0 Then Exit Sub
+    before = Left$(s, yPos(1) - 1)
+
+    If LooksLikeAuthors(before) Then               ' Smith, J. (2020). / Smith, J., 2020.
+        b.YearSure = True
+        b.Auth = LCase$(before)
+        b.Pub = yKey(1)
+        If Right$(TrimAll(before), 1) = "(" Then   ' keep all of "(1962/2012)"
+            q = InStr(yPos(1), s, ")")
+            If q > 0 And q - yPos(1) <= 40 Then b.Pub = LCase$(Mid$(s, yPos(1), q - yPos(1)))
+        End If
+        b.Authors = CountAuthors(before)
+    Else                                           ' year comes later in the entry
+        q = InStr(b.Low, "accessed")
+        If q = 0 Then q = InStr(b.Low, "retrieved")
+        If q > yPos(1) Then b.Low = Left$(b.Low, q - 1)
+    End If
+End Sub
+
+' True if the text in front of a year holds only names, not a title
+Private Function LooksLikeAuthors(ByVal s As String) As Boolean
+    Dim i As Long, ch As String, w As String, last As String
+
+    s = TrimAll(s)
+    If Len(s) < 2 Then Exit Function
+    last = Right$(s, 1)
+    If InStr("([.,", last) = 0 Then
+        If Not IsLetter(last) Then Exit Function
+        If LCase$(Right$(s, 5)) <> "et al" And UCase$(last) <> last Then Exit Function
+    End If
+
+    s = s & " "
+    For i = 1 To Len(s)
+        ch = Mid$(s, i, 1)
+        If IsLetter(ch) Or ch = "-" Or ch = "'" Then
+            w = w & ch
+        Else
+            If Len(w) >= 4 And Left$(w, 1) = LCase$(Left$(w, 1)) Then
+                Select Case w
+                Case "della", "others", "editor", "editors", "with", "trans"
+                Case Else
+                    If Not IsName(w) Then Exit Function
+                End Select
+            End If
+            w = ""
+        End If
+    Next
+    LooksLikeAuthors = True
+End Function
+
+' 1, 2 or 3 (= three or more). Only used to choose between close matches.
+Private Function CountAuthors(ByVal s As String) As Long
+    Dim i As Long, ch As String, w As String, names As Long, initials As Long
+    Dim commas As Long, joined As Boolean, low As String
+
+    low = LCase$(s)
+    If InStr(low, "et al") > 0 Or InStr(low, "others") > 0 Then CountAuthors = 3: Exit Function
+    joined = InStr(low, "&") > 0 Or InStr(low, " and ") > 0
+    s = s & " "
+    For i = 1 To Len(s)
+        ch = Mid$(s, i, 1)
+        If ch = "," Then commas = commas + 1
+        If IsLetter(ch) Or ch = "-" Or ch = "'" Then
+            w = w & ch
+        Else
+            If Len(w) > 0 Then
+                If Len(w) = 1 Or (Len(w) <= 3 And w = UCase$(w)) Then
+                    initials = initials + 1
+                ElseIf IsName(w) Then
+                    names = names + 1
+                End If
+            End If
+            w = ""
+        End If
+    Next
+    If initials > 0 Then                           ' Smith, J., & Lee, K.
+        CountAuthors = names
+        If names > 3 Then CountAuthors = 3
+        If names < 1 Then CountAuthors = 1
+    ElseIf Not joined Then                         ' World Health Organization
+        CountAuthors = 1
+    ElseIf commas <= 2 Then                        ' Smith, John, and Kate Lee
+        CountAuthors = 2
+    Else
+        CountAuthors = 3
+    End If
+End Function
+
+' Removes web addresses and DOIs
+Private Function DropLinks(ByVal s As String) As String
+    Dim w() As String, i As Long, low As String, p As Long
+    s = Replace(Replace(s, vbTab, " "), Chr(11), " ")
+    w = Split(s, " ")
+    For i = 0 To UBound(w)
+        low = LCase$(w(i))
+        p = InStr(low, "http")
+        If p = 0 Then p = InStr(low, "www.")
+        If p = 0 Then p = InStr(low, "doi:")
+        If p = 0 Then p = InStr(low, "doi.org")
+        If p = 0 And InStr(low, "/") > 0 Then p = InStr(low, "10.")
+        If p > 0 Then w(i) = Left$(w(i), p - 1)
+    Next
+    DropLinks = Join(w, " ")
+End Function
+
+' Same length as before, so positions stay valid
+Private Function PlainText(ByVal s As String) As String
+    s = Replace(s, ChrW(8217), "'")
+    s = Replace(s, ChrW(8209), "-")
+    PlainText = Replace(s, ChrW(160), " ")
+End Function
 
 Private Sub BookmarkEntries()
     Dim i As Long
@@ -360,6 +521,8 @@ Private Function LinkManagedCitations(bibRng As Range) As Long
         End Select
     Next
 
+    cits = rs
+    citCount = n
     For i = 1 To n
         If Not rs(i).InRange(bibRng) Then
             wasLocked = False
@@ -498,10 +661,10 @@ End Function
 '  AUTHOR-DATE STYLES
 '===========================================================================
 Private Sub LinkAuthorDate(r As Range, ByVal t As String, ByVal typed As Boolean)
-    Dim parts() As String, p As Long, core As String
+    Dim parts() As String, p As Long, core As String, gap As String
     Dim yPos() As Long, yLen() As Long, yKey() As String, ny As Long, y As Long
-    Dim segNames() As String, segN As Long, useNames() As String, useN As Long
-    Dim ctx() As String, nCtx As Long, ctxDone As Boolean
+    Dim seg As CiteNames, use As CiteNames, ctx As CiteNames
+    Dim ctxDone As Boolean, ctxNear As Boolean, narrative As Boolean, report As Boolean
     Dim toks() As String, ents() As Long, cnt As Long
     Dim prevEnd As Long, tokStart As Long, tokEnd As Long, tokText As String, idx As Long
 
@@ -510,21 +673,27 @@ Private Sub LinkAuthorDate(r As Range, ByVal t As String, ByVal typed As Boolean
     For p = 0 To UBound(parts)
         core = CleanPart(parts(p))
         ny = FindYears(core, yPos, yLen, yKey)
-        useN = 0
+        use.N = 0
         prevEnd = 0
         For y = 1 To ny
             ' names written before this year ("Smith & Lee, 2020")
-            segN = GetNames(Mid$(core, prevEnd + 1, yPos(y) - prevEnd - 1), segNames)
-            If segN > 0 Then
-                useNames = segNames: useN = segN
+            gap = Mid$(core, prevEnd + 1, yPos(y) - prevEnd - 1)
+            GetNames gap, seg, False
+            If seg.N > 0 Then
+                use = seg
+                narrative = False
+                report = LooksCited(gap, seg)
                 tokStart = prevEnd + 1
                 Do While tokStart < yPos(y) And InStr(" ,;&" & ChrW(160), Mid$(core, tokStart, 1)) > 0
                     tokStart = tokStart + 1
                 Loop
             Else
                 If y = 1 Then                     ' "(2020)" - names are in the sentence before
-                    If Not ctxDone Then nCtx = ContextNames(r, ctx): ctxDone = True
-                    If nCtx > 0 Then useNames = ctx: useN = nCtx
+                    If Not ctxDone Then ctxNear = ContextNames(r, ctx): ctxDone = True
+                    use = ctx
+                    narrative = True
+                    report = False
+                    If ctxNear Then report = ctx.EtAl Or KnownAuthor(ctx)
                 End If
                 tokStart = yPos(y)                ' "Smith, 2019, 2020" - same author
             End If
@@ -537,8 +706,13 @@ Private Sub LinkAuthorDate(r As Range, ByVal t As String, ByVal typed As Boolean
             tokText = Mid$(core, tokStart, tokEnd - tokStart + 1)
 
             idx = 0
-            If useN > 0 Then idx = MatchEntry(useNames, useN, yKey(y))
-            If idx = 0 And Not typed Then NoteMiss tokText
+            If use.N > 0 Then idx = MatchEntry(use, yKey(y), narrative)
+            If idx < 0 Then
+                NoteMiss Left$(NameHint(use, narrative) & tokText, 40) & "  (fits several references)"
+                idx = 0
+            ElseIf idx = 0 And (report Or Not typed) Then
+                NoteMiss NameHint(use, narrative) & tokText
+            End If
             AddTok toks, ents, cnt, tokText, idx
             prevEnd = yPos(y) + yLen(y) - 1
         Next
@@ -546,30 +720,190 @@ Private Sub LinkAuthorDate(r As Range, ByVal t As String, ByVal typed As Boolean
     LinkTokens r, toks, ents, cnt
 End Sub
 
-Private Function MatchEntry(names() As String, ByVal nNames As Long, ByVal yearKey As String) As Long
-    Dim i As Long, k As Long, p As Long, sc As Long, nameSc As Long, extra As Long
-    Dim best As Long, bestSc As Long, head As String
+' For the message: "(2020)" alone would not say which citation is meant
+Private Function NameHint(c As CiteNames, ByVal narrative As Boolean) As String
+    If narrative And c.N > 0 Then NameHint = c.Nm(1) & " ... "
+End Function
 
-    For i = 1 To bibCount
-        If HasYear(bib(i).Low, yearKey) Then
-            head = Left$(bib(i).Low, 150)
-            nameSc = 0: extra = 0
-            For k = 1 To nNames
-                p = WordPos(head, LCase$(names(k)))
-                If p > 0 Then
-                    If p <= 3 Then
-                        If nameSc < 6 Then nameSc = 6          ' entry starts with this name
-                    ElseIf k = 1 Then
-                        If nameSc < 4 Then nameSc = 4          ' "van der Berg"
-                    End If
-                    If k > 1 Then extra = extra + 1
-                End If
-            Next
-            sc = 5 + nameSc + extra
-            If sc > bestSc Then bestSc = sc: best = i
+' "(Smith, 2020)" or "(Smith 2020)", but not "(June 2020)" or "(COVID-19 in 2020)"
+Private Function LooksCited(ByVal gap As String, c As CiteNames) As Boolean
+    Dim p As Long, rest As String, i As Long
+
+    Select Case LCase$(c.Nm(c.N))
+    Case "january", "february", "march", "april", "june", "july", "august", _
+         "september", "october", "november", "december", "spring", "summer", "autumn", "winter"
+        Exit Function
+    End Select
+    If c.EtAl Then LooksCited = True: Exit Function
+    gap = PlainText(gap)
+    p = InStrRev(gap, c.Nm(c.N))
+    If p = 0 Then Exit Function
+    rest = Mid$(gap, p + Len(c.Nm(c.N)))
+    For i = 1 To Len(rest)
+        If InStr(" ,.([", Mid$(rest, i, 1)) = 0 Then Exit Function
+    Next
+    LooksCited = True
+End Function
+
+' Returns the matching entry, 0 if there is none, -1 if several fit equally well
+Private Function MatchEntry(c As CiteNames, ByVal yearKey As String, ByVal narrative As Boolean) As Long
+    Dim s As Long, idx As Long, ok As Boolean
+
+    For s = 1 To c.N                               ' s = the name taken as first author
+        ok = (s = 1)
+        If Not ok Then
+            If narrative Then                      ' "When Smith (2020)", "In Nepal, Lee (2020)"
+                If IsFirstAuthor(c.Nm(s - 1)) Then Exit Function
+                ok = (c.How(s) <> HOW_AND)
+            Else                                   ' "(cited in Lee, 2020)"
+                ok = (c.How(s) = HOW_WORD)
+            End If
+        End If
+        If ok Then
+            idx = BestEntry(c, s, yearKey)
+            If idx <> 0 Then MatchEntry = idx: Exit Function
         End If
     Next
-    If bestSc >= 9 Then MatchEntry = best          ' year AND author must match
+End Function
+
+Private Function BestEntry(c As CiteNames, ByVal s As Long, ByVal yearKey As String) As Long
+    Dim i As Long, sc As Long, best As Long, bestSc As Long, tie As Boolean
+
+    For i = 1 To bibCount
+        sc = EntryScore(i, c, s, yearKey)
+        If sc > bestSc Then
+            bestSc = sc: best = i: tie = False
+        ElseIf sc > 0 And sc = bestSc Then
+            If bib(i).Low <> bib(best).Low Then tie = True   ' an entry listed twice is no tie
+        End If
+    Next
+    If tie Then BestEntry = -1 Else BestEntry = best
+End Function
+
+' 0 = does not fit. Year, first author and named co-authors must all fit.
+Private Function EntryScore(ByVal i As Long, c As CiteNames, ByVal s As Long, ByVal yearKey As String) As Long
+    Dim sc As Long, k As Long, co As Long, form As Long, last As Long
+    Dim head As String, joined As Boolean, shortList As Boolean, need As Boolean
+
+    ' year
+    If bib(i).YearSure Then
+        If HasYear(bib(i).Pub, yearKey) Then
+            sc = 2
+        Else
+            k = InStr(bib(i).Low, "original work published")
+            If k = 0 Then Exit Function
+            If Not HasYear(Mid$(bib(i).Low, k), yearKey) Then Exit Function
+            sc = 1
+        End If
+    Else
+        If Not HasYear(bib(i).Low, yearKey) Then Exit Function
+        sc = 1
+    End If
+
+    ' first author
+    k = StartScore(i, c.Nm(s))
+    If k = 0 Then Exit Function
+    sc = sc + k
+
+    ' other names
+    last = c.N
+    For k = s + 1 To c.N
+        If c.How(k) = HOW_WORD Then last = k - 1: Exit For
+        If c.How(k) = HOW_AND Then joined = True
+    Next
+    head = EntryHead(i)
+    shortList = InStr(head, "et al") > 0 Or InStr(head, "others") > 0
+    For k = s + 1 To last
+        If c.How(k) = HOW_AND Or c.How(k) = HOW_COMMA Then co = co + 1
+        need = (c.How(k) = HOW_NEXT) Or joined
+        If WordPos(head, LCase$(c.Nm(k))) > 0 Or WordPos(head, LCase$(BareName(c.Nm(k)))) > 0 Then
+            sc = sc + 1
+        ElseIf need And Not shortList Then
+            Exit Function
+        End If
+    Next
+
+    ' "Smith", "Smith & Lee" and "Smith et al." point to different numbers of authors
+    form = 1
+    If joined Then form = 1 + co
+    If c.EtAl Or form > 3 Then form = 3
+    If bib(i).Authors = form Then sc = sc + 2
+    EntryScore = sc
+End Function
+
+Private Function EntryHead(ByVal i As Long) As String
+    If bib(i).YearSure Then EntryHead = bib(i).Auth Else EntryHead = Left$(bib(i).Low, 150)
+End Function
+
+' Does the entry start with this name? 10-11 = yes, 7 = yes but "Berg" / "van der Berg"
+Private Function StartScore(ByVal i As Long, ByVal nm As String) As Long
+    Dim head As String, p As Long, lead As Long, n As String
+
+    head = EntryHead(i)
+    n = LCase$(nm)
+    p = WordPos(head, n)
+    If p > 0 Then
+        lead = LeadKind(Left$(head, p - 1))
+        If lead = 1 Then
+            StartScore = 10
+            If Mid$(head, p + Len(n), 1) = "," Then StartScore = 11
+        ElseIf lead = 2 Then
+            StartScore = 7
+        End If
+    ElseIf InStr(n, " ") > 0 Then
+        n = BareName(n)
+        p = WordPos(head, n)
+        If p > 0 Then
+            If LeadKind(Left$(head, p - 1)) > 0 Then StartScore = 7
+        End If
+    End If
+End Function
+
+' Text in front of the first surname: 1 = nothing that matters, 2 = "van der", 0 = other words
+Private Function LeadKind(ByVal s As String) As Long
+    Dim i As Long, ch As String, w As String
+    LeadKind = 1
+    s = s & " "
+    For i = 1 To Len(s)
+        ch = Mid$(s, i, 1)
+        If IsLetter(ch) Then
+            w = w & ch
+        Else
+            If IsParticle(w) Then
+                LeadKind = 2
+            ElseIf Len(w) > 1 And w <> "the" Then
+                LeadKind = 0
+                Exit Function
+            End If
+            w = ""
+        End If
+    Next
+End Function
+
+Private Function IsFirstAuthor(ByVal nm As String) As Boolean
+    Dim i As Long
+    For i = 1 To bibCount
+        If StartScore(i, nm) > 0 Then IsFirstAuthor = True: Exit Function
+    Next
+End Function
+
+Private Function KnownAuthor(c As CiteNames) As Boolean
+    Dim k As Long
+    For k = 1 To c.N
+        If IsFirstAuthor(c.Nm(k)) Then KnownAuthor = True: Exit Function
+    Next
+End Function
+
+Private Function BareName(ByVal nm As String) As String
+    BareName = Mid$(nm, InStrRev(nm, " ") + 1)
+End Function
+
+Private Function IsParticle(ByVal w As String) As Boolean
+    Select Case w
+    Case "van", "von", "der", "den", "de", "del", "della", "di", "da", "dos", "du", "la", "le", _
+         "ten", "ter", "zu", "bin", "ibn", "af", "av"
+        IsParticle = True
+    End Select
 End Function
 
 ' Years in a citation: 2020, 2020a, n.d., n.d.-b, in press (page numbers skipped)
@@ -630,10 +964,14 @@ Private Function IsPageNumber(ByVal s As String, ByVal i As Long) As Boolean
         ch = Mid$(s, k, 1)
         If IsLetter(ch) Then w = ch & w: k = k - 1 Else Exit Do
     Loop
+    IsPageNumber = IsLocatorWord(w)
+End Function
+
+Private Function IsLocatorWord(ByVal w As String) As Boolean
     Select Case LCase$(w)
     Case "p", "pp", "page", "pages", "para", "fig", "figure", "table", "tab", "ch", "chap", _
          "chapter", "sec", "section", "vol", "no", "eq", "line", "lines", "s"
-        IsPageNumber = True
+        IsLocatorWord = True
     End Select
 End Function
 
@@ -662,36 +1000,80 @@ Private Function HasYear(ByVal body As String, ByVal key As String) As Boolean
 End Function
 
 ' Capitalised words that can be author names
-Private Function GetNames(ByVal s As String, names() As String) As Long
-    Dim i As Long, ch As String, w As String, n As Long
+' Collects the author names in s. With tail = True only the names that run up
+' to the end of s are kept: "As Lee showed, Smith and Kim" -> Smith, Kim
+Private Sub GetNames(ByVal s As String, c As CiteNames, ByVal tail As Boolean)
+    Dim i As Long, ch As String, w As String, lw As String
+    Dim how As Long, part As String, prevWord As String
 
-    ReDim names(1 To 8)
-    s = s & " "
+    c.N = 0: c.EtAl = False
+    how = HOW_FIRST
+    s = PlainText(s) & " "
     For i = 1 To Len(s)
         ch = Mid$(s, i, 1)
-        If IsLetter(ch) Or ((ch = "'" Or ch = "-" Or ch = ChrW(8217)) And Len(w) > 0) Then
+        If IsLetter(ch) Or ((ch = "'" Or ch = "-") And Len(w) > 0) Then
             w = w & ch
         Else
-            Do While Len(w) > 0
-                ch = Right$(w, 1)
-                If ch = "'" Or ch = "-" Or ch = ChrW(8217) Then w = Left$(w, Len(w) - 1) Else Exit Do
+            Do While Right$(w, 1) = "'" Or Right$(w, 1) = "-"
+                w = Left$(w, Len(w) - 1)
             Loop
-            If IsName(w) Then
-                n = n + 1
-                If n > UBound(names) Then ReDim Preserve names(1 To n * 2)
-                names(n) = w
+            If LCase$(Right$(w, 2)) = "'s" Then w = Left$(w, Len(w) - 2)
+
+            If Len(w) > 0 Then
+                lw = LCase$(w)
+                If w = lw And IsParticle(w) Then                ' "van der" belongs to the next name
+                    part = part & w & " "
+                ElseIf lw = "and" Or lw = "et" Or w = "und" Or w = "y" Or w = "e" Then
+                    how = HOW_AND: part = ""
+                ElseIf lw = "al" Or w = "colleagues" Or w = "others" Or w = "coworkers" Or w = "co-workers" Then
+                    c.EtAl = (c.N > 0): how = HOW_NEXT: part = ""
+                ElseIf w = "of" Or w = "for" Or w = "on" Or w = "the" Then
+                    part = ""
+                    If c.N > 0 And how <> HOW_AND Then how = HOW_NEXT
+                ElseIf Len(w) = 1 Then
+                    ' initial: ignore
+                ElseIf IsName(w) And c.N < 40 Then
+                    c.N = c.N + 1
+                    c.Nm(c.N) = part & w
+                    c.How(c.N) = how
+                    If c.N = 1 Then c.How(1) = HOW_FIRST
+                    how = HOW_NEXT: part = ""
+                Else
+                    how = HOW_WORD: part = ""
+                    If tail Then c.N = 0: c.EtAl = False
+                End If
+                prevWord = lw
+                w = ""
             End If
-            w = ""
+
+            Select Case ch
+            Case "&"
+                how = HOW_AND
+            Case ","
+                If how <> HOW_AND Then how = HOW_COMMA
+            Case "(", "["
+                how = HOW_WORD
+            Case ")", "]", ":", ";"
+                how = HOW_WORD
+                If tail Then c.N = 0: c.EtAl = False
+            Case "."
+                If tail And Len(prevWord) > 2 Then c.N = 0: c.EtAl = False   ' new sentence
+            End Select
         End If
     Next
-    GetNames = n
-End Function
+End Sub
 
 Private Function IsName(ByVal w As String) As Boolean
-    Dim c As String
+    Dim c As String, i As Long
     If Len(w) < 2 Then Exit Function
     c = Left$(w, 1)
-    If Not (UCase$(c) = c And LCase$(c) <> c) Then Exit Function
+    If UCase$(c) <> c Or LCase$(c) = c Then
+        i = InStr(w, "-")                              ' al-Masri, d'Angelo
+        If i = 0 Then i = InStr(w, "'")
+        If i = 0 Or i > 4 Then Exit Function
+        c = Mid$(w, i + 1, 1)
+        If UCase$(c) <> c Or LCase$(c) = c Then Exit Function
+    End If
     Select Case LCase$(w)
     Case "et", "al", "and", "see", "also", "cf", "eg", "ie", "in", "the", "for", "of", "as", "by", _
          "from", "with", "but", "however", "this", "these", "that", "both", "while", "although", _
@@ -702,23 +1084,36 @@ Private Function IsName(ByVal w As String) As Boolean
 End Function
 
 ' For "(2020)": take names from the words just before the citation
-Private Function ContextNames(r As Range, ctx() As String) As Long
-    Dim s As Long, c As Range, all() As String, n As Long, i As Long, k As Long
+' For "(2020)": take names from the words just before the citation.
+' True if they stand directly in front of it: "Smith and Lee (2020)"
+Private Function ContextNames(r As Range, ctx As CiteNames) As Boolean
+    Dim s As Long, c As Range, t As String
 
+    ctx.N = 0
     s = r.Paragraphs(1).Range.Start
-    If r.Start - s > 80 Then s = r.Start - 80
+    If r.Start - s > 120 Then s = r.Start - 120
     If s >= r.Start Then Exit Function
     Set c = r.Duplicate
     c.SetRange s, r.Start
-    n = GetNames(c.Text, all)
-    If n = 0 Then Exit Function
-    k = n - 3
-    If k < 1 Then k = 1
-    ReDim ctx(1 To n - k + 1)
-    For i = k To n
-        ctx(i - k + 1) = all(i)
+    t = c.Text
+    If s > r.Paragraphs(1).Range.Start Then t = Mid$(t, InStr(t, " ") + 1)   ' cut-off word
+    ContextNames = NamesBefore(t, ctx)
+End Function
+
+Private Function NamesBefore(ByVal t As String, ctx As CiteNames) As Boolean
+    Dim all As CiteNames, k As Long
+
+    GetNames t, ctx, True
+    If ctx.N > 0 Then NamesBefore = True: Exit Function
+
+    GetNames t, all, False                         ' "Smith's early study (2020)": nearest name first
+    If all.N = 0 Then Exit Function
+    ctx.EtAl = False
+    For k = 1 To all.N
+        ctx.Nm(k) = all.Nm(all.N - k + 1)
+        ctx.How(k) = HOW_WORD
     Next
-    ContextNames = n - k + 1
+    ctx.N = all.N
 End Function
 
 Private Function CleanPart(ByVal s As String) As String
@@ -732,25 +1127,40 @@ End Function
 '===========================================================================
 '  CITATIONS TYPED AS PLAIN TEXT (no reference manager fields)
 '===========================================================================
-Private Function LinkTypedCitations(bibRng As Range) As Long
+Private Function LinkTypedCitations(bibRng As Range, ByVal managed As Boolean) As Long
     Dim cnt As Long
     If bibNumbered Then
-        cnt = RunTyped("\[*\]", False, 1, bibRng)               ' [1], [2-4]
-        If cnt = 0 Then cnt = RunTyped("", True, 2, bibRng)     ' superscript 1,2
+        cnt = RunTyped("\[*\]", False, 1, bibRng)               ' [1], [2-4], [4, p. 12]
+        ' plain superscripts and brackets are too vague if a reference manager is in use
+        If cnt = 0 And Not managed Then cnt = RunTyped("", True, 2, bibRng)
     Else
         cnt = RunTyped("\(*\)", False, 3, bibRng)               ' (Smith, 2020)
-        If cnt = 0 Then cnt = RunTyped("\[*\]", False, 1, bibRng)
+        If cnt = 0 And Not managed Then cnt = RunTyped("\[*\]", False, 1, bibRng)
     End If
     LinkTypedCitations = cnt
 End Function
 
 Private Function RunTyped(ByVal pattern As String, ByVal superOnly As Boolean, _
                           ByVal kind As Long, bibRng As Range) As Long
-    Dim f As Range, hits() As Range, n As Long, i As Long, lastStart As Long, before As Long
+    Dim st As Range, before As Long
+    before = linkCount
+    For Each st In gDoc.StoryRanges
+        Select Case st.StoryType
+        Case wdMainTextStory
+            RunTypedStory st, pattern, superOnly, kind, bibRng
+        Case wdFootnotesStory, wdEndnotesStory
+            If kind <> 2 Then RunTypedStory st, pattern, superOnly, kind, bibRng
+        End Select
+    Next
+    RunTyped = linkCount - before
+End Function
+
+Private Sub RunTypedStory(st As Range, ByVal pattern As String, ByVal superOnly As Boolean, _
+                          ByVal kind As Long, bibRng As Range)
+    Dim f As Range, hits() As Range, n As Long, i As Long, lastStart As Long
 
     ReDim hits(1 To 32)
-    before = linkCount
-    Set f = gDoc.Content
+    Set f = st.Duplicate
     With f.Find
         .ClearFormatting
         .Text = pattern
@@ -784,34 +1194,37 @@ Private Function RunTyped(ByVal pattern As String, ByVal superOnly As Boolean, _
             LinkNumeric hits(i), hits(i).Text
         End If
     Next
-    RunTyped = linkCount - before
+End Sub
+
+' Already handled as a Mendeley / Zotero / EndNote / Word citation?
+Private Function IsManaged(f As Range) As Boolean
+    Dim i As Long
+    For i = 1 To citCount
+        If cits(i).StoryType = f.StoryType Then
+            If f.Start < cits(i).End And f.End > cits(i).Start Then IsManaged = True: Exit Function
+        End If
+    Next
 End Function
 
 Private Function TypedOk(f As Range, ByVal kind As Long, bibRng As Range) As Boolean
-    Dim t As String, inner As String, i As Long, ch As String, hasDigit As Boolean
+    Dim t As String, inner As String
     Dim a() As Long, b() As Long, c() As String
 
-    If f.StoryType <> wdMainTextStory Then Exit Function
-    If f.End > bibRng.Start And f.Start < bibRng.End Then Exit Function
+    If f.StoryType = bibRng.StoryType Then
+        If f.End > bibRng.Start And f.Start < bibRng.End Then Exit Function
+    End If
     t = f.Text
     If Len(t) = 0 Or Len(t) > 300 Or InStr(t, vbCr) > 0 Then Exit Function
 
     If kind = 3 Then
-        TypedOk = (FindYears(t, a, b, c) > 0)
+        If FindYears(t, a, b, c) > 0 Then TypedOk = Not IsManaged(f)
         Exit Function
     End If
 
     If kind = 1 Then inner = Mid$(t, 2, Len(t) - 2) Else inner = t
     If Len(inner) = 0 Or Len(inner) > 60 Then Exit Function
-    For i = 1 To Len(inner)
-        ch = Mid$(inner, i, 1)
-        If ch Like "#" Then
-            hasDigit = True
-        ElseIf InStr(", ;-" & ChrW(8211) & ChrW(8212) & ChrW(160), ch) = 0 Then
-            Exit Function
-        End If
-    Next
-    If Not hasDigit Then Exit Function
+    If Not NumberListOk(inner, kind = 1) Then Exit Function
+    If IsManaged(f) Then Exit Function
 
     If kind = 2 Then                                   ' superscript: not footnote marks or 10^3
         If f.Footnotes.Count > 0 Or f.Endnotes.Count > 0 Then Exit Function
@@ -821,6 +1234,34 @@ Private Function TypedOk(f As Range, ByVal kind As Long, bibRng As Range) As Boo
         End If
     End If
     TypedOk = True
+End Function
+
+' "1", "2, 5-7" and, if pages are allowed, "4, p. 12". The first item must be a number.
+Private Function NumberListOk(ByVal s As String, ByVal pagesOk As Boolean) As Boolean
+    Dim parts() As String, i As Long, k As Long, t As String
+
+    parts = Split(Replace(s, ";", ","), ",")
+    For i = 0 To UBound(parts)
+        t = TrimAll(parts(i))
+        If i > 0 And pagesOk Then                      ' drop "p. ", "pp. ", "Fig. "
+            k = 1
+            Do While IsLetter(Mid$(t, k, 1))
+                k = k + 1
+            Loop
+            If k > 1 Then
+                If Not IsLocatorWord(Left$(t, k - 1)) Then Exit Function
+                If Mid$(t, k, 1) = "." Then k = k + 1
+                t = TrimAll(Mid$(t, k))
+            End If
+        End If
+        If Not (Left$(t, 1) Like "#") Then Exit Function
+        For k = 1 To Len(t)
+            If Not (Mid$(t, k, 1) Like "#") Then
+                If InStr(" -" & ChrW(8211) & ChrW(8212) & ChrW(160), Mid$(t, k, 1)) = 0 Then Exit Function
+            End If
+        Next
+    Next
+    NumberListOk = True
 End Function
 
 '===========================================================================
@@ -930,12 +1371,22 @@ Private Function WordPos(ByVal hay As String, ByVal needle As String) As Long
     If Len(needle) = 0 Then Exit Function
     p = InStr(1, hay, needle)
     Do While p > 0
-        If Not IsLetter(PrevChar(hay, p)) And Not IsLetter(Mid$(hay, p + Len(needle), 1)) Then
+        If Not InWord(hay, p - 1, -1) And Not InWord(hay, p + Len(needle), 1) Then
             WordPos = p
             Exit Function
         End If
         p = InStr(p + 1, hay, needle)
     Loop
+End Function
+
+' Letter, or a hyphen inside a word: "Smith" is not found in "Smith-Lee"
+Private Function InWord(ByVal s As String, ByVal i As Long, ByVal dirn As Long) As Boolean
+    If i < 1 Or i > Len(s) Then Exit Function
+    If IsLetter(Mid$(s, i, 1)) Then
+        InWord = True
+    ElseIf Mid$(s, i, 1) = "-" And i + dirn >= 1 Then
+        InWord = IsLetter(Mid$(s, i + dirn, 1))
+    End If
 End Function
 
 Private Function PrevChar(ByVal s As String, ByVal i As Long) As String
