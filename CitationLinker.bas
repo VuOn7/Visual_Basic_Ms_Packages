@@ -4,7 +4,7 @@ Option Explicit
 ' CitationLinker - makes every in-text citation a clickable link to its
 ' entry in the reference list (Microsoft Word, Windows and Mac).
 '
-' Version 1.1.0 (December 2026)
+' Version 1.2.0 (December 2026)
 ' Copyright (C) 2025-2026 VuOn7
 ' Free software under the GNU General Public License v3.0, without any
 ' warranty. See the LICENSE file or <https://www.gnu.org/licenses/>.
@@ -30,14 +30,25 @@ Option Explicit
 '   with the mouse and run it again.
 '   4. Save as .docx (macro not kept) or .docm (macro kept).
 '
-'   LinkCitations        create / refresh links (safe to run repeatedly)
+'   LinkCitations        create / refresh links (safe to run repeatedly).
+'                        Asks for the citation style (or a journal name) and
+'                        whether the links should be blue. The style tells the
+'                        macro what to look for; it does not reformat citations.
 '   RemoveCitationLinks  remove everything this macro added
 '===========================================================================
 
 ' ---- Options ---------------------------------------------------------------
-Private Const KEEP_ORIGINAL_LOOK As Boolean = True ' False = blue underlined links
+Private Const ASK_OPTIONS As Boolean = True        ' False = use the next two lines, no questions
+Private Const DEFAULT_STYLE As Long = 1            ' 1 to 5, see AskStyle
+Private Const KEEP_ORIGINAL_LOOK As Boolean = False ' False = blue underlined links
 Private Const SHOW_TOOLTIP As Boolean = True       ' hover shows the reference
 Private Const BM_PREFIX As String = "CiteRef_"
+
+Private Const ST_AUTO As Long = 1
+Private Const ST_AUTHOR As Long = 2      ' (Smith, 2020)
+Private Const ST_BRACKET As Long = 3     ' [1]
+Private Const ST_PAREN As Long = 4       ' (1)
+Private Const ST_SUPER As Long = 5       ' superscript 1
 
 ' ---- Internal state --------------------------------------------------------
 Private Type BibEntry
@@ -60,6 +71,7 @@ Private Type CiteNames
     N As Long
     Nm(1 To 40) As String
     How(1 To 40) As Long
+    Pos(1 To 40) As Long     ' where the name starts in the text
     EtAl As Boolean
 End Type
 Private Const HOW_FIRST As Long = 1     ' first name
@@ -77,12 +89,34 @@ Private missCount As Long
 Private missList As String
 Private cits() As Range          ' citations made by a reference manager
 Private citCount As Long
+Private citeStyle As Long
+Private keepLook As Boolean
+Private firstName As Long        ' set by MatchEntry: which name was the first author
+Private ctxText As String        ' set by ContextNames: the text it searched
 
 '===========================================================================
 '  PUBLIC MACROS
 '===========================================================================
 Public Sub LinkCitations()
     Dim bibRng As Range, trackWas As Boolean, found As Long, msg As String
+
+    citeStyle = DEFAULT_STYLE
+    keepLook = KEEP_ORIGINAL_LOOK
+    If ASK_OPTIONS Then
+        citeStyle = AskStyle()
+        If citeStyle = 0 Then Exit Sub             ' cancelled
+        Select Case MsgBox("Show the links in blue?" & vbCr & vbCr & _
+                           "Yes = blue and underlined, easy to see" & vbCr & _
+                           "No = citations keep their normal look but are still clickable", _
+                           vbYesNoCancel + vbQuestion, "Citation Linker")
+        Case vbYes
+            keepLook = False
+        Case vbNo
+            keepLook = True
+        Case Else
+            Exit Sub
+        End Select
+    End If
 
     Set gDoc = ActiveDocument
     linkCount = 0: missCount = 0: missList = "": bibCount = 0: citCount = 0
@@ -118,14 +152,16 @@ Public Sub LinkCitations()
 
     If linkCount = 0 Then
         msg = "Found " & bibCount & " references but no citations I could link." & vbCr & _
+              "If you chose a style, run it again and choose 1 (detect automatically)." & vbCr & _
               "If your citations are images or text boxes, they can't be linked."
     Else
-        msg = linkCount & " citation link(s) created to " & bibCount & " references (" & _
-              IIf(bibNumbered, "numbered", "author-date") & " style)."
+        msg = linkCount & " citation link(s) created to " & bibCount & " references."
     End If
     If missCount > 0 Then
         msg = msg & vbCr & vbCr & missCount & " citation(s) not linked, please check:" & missList
         If missCount > 10 Then msg = msg & vbCr & "  ..."
+        If InStr(missList, "fits several") > 0 Then msg = msg & vbCr & vbCr & _
+            "To tell apart references with the same author and year, use 2016a and 2016b."
     End If
     msg = msg & vbCr & vbCr & "Ctrl+Click (Mac: Cmd+Click) a citation to jump to its reference."
 
@@ -162,6 +198,117 @@ Fail:
     msg = "Stopped because of an error: " & Err.Description
     Resume Finish
 End Sub
+
+'===========================================================================
+'  CHOOSING THE STYLE
+'===========================================================================
+' Returns ST_AUTO ... ST_SUPER, or 0 if cancelled
+Private Function AskStyle() As Long
+    Dim a As String, note As String, n As Long
+
+    Do
+        a = InputBox(note & "Which citation style does this document use?" & vbCr & vbCr & _
+            "1 = Detect automatically" & vbCr & _
+            "2 = (Smith, 2020)   APA 7th, Harvard, Chicago author-date" & vbCr & _
+            "3 = [1]   IEEE" & vbCr & _
+            "4 = (1)   Vancouver" & vbCr & _
+            "5 = Superscript 1   AMA, Nature" & vbCr & vbCr & _
+            "Type a number, a style (IEEE, APA 7th) or a journal name (Journal of Glaciology).", _
+            "Citation Linker", CStr(DEFAULT_STYLE))
+        a = TrimAll(a)
+        If Len(a) = 0 Then Exit Function
+        If Len(a) = 1 And a Like "[1-5]" Then n = CLng(a) Else n = StyleFromName(a)
+        If n > 0 Then AskStyle = n: Exit Function
+        note = "I don't know """ & Left$(a, 60) & """. Please choose a number: look at how " & _
+               "citations appear in your text." & vbCr & vbCr
+    Loop
+End Function
+
+' Journal styles checked against the Citation Style Language database
+' (citationstyles.org), which Mendeley and Zotero also use. To add a journal,
+' put its name in lower case, without "the" or punctuation, between two bars.
+Private Function StyleFromName(ByVal t As String) As Long
+    Dim s As String, key As String
+
+    key = "|" & StyleKey(t) & "|"
+    If key = "||" Then Exit Function
+
+    s = "|"
+    s = s & "advances in water resources|agu|ambio|american geophysical union|"
+    s = s & "american meteorological society|american political science association|"
+    s = s & "american psychological association|american sociological association|ams|apa|apsa|"
+    s = s & "arctic antarctic and alpine research|asa|atmospheric chemistry and physics|author date|"
+    s = s & "author year|biogeosciences|bulletin of american meteorological society|catena|"
+    s = s & "chemosphere|chicago author date|climate dynamics|climate of past|climatic change|"
+    s = s & "cold regions science and technology|conservation biology|copernicus|cryosphere|"
+    s = s & "earth and planetary science letters|earth and space science|earth s future|"
+    s = s & "earth science reviews|earth surface dynamics|earth surface processes and landforms|"
+    s = s & "earth system science data|earths future|ecological economics|ecological indicators|"
+    s = s & "ecology|ecology and society|ecology letters|elife|elsevier harvard|energy policy|"
+    s = s & "environmental earth sciences|environmental modelling and software|"
+    s = s & "environmental monitoring and assessment|environmental pollution|"
+    s = s & "environmental research letters|environmental science and pollution research|frontiers|"
+    s = s & "frontiers in earth science|frontiers in environmental science|frontiers in plant science|"
+    s = s & "frontiers in psychology|geology|geomorphology|geophysical research letters|"
+    s = s & "geoscientific model development|global and planetary change|global change biology|grl|"
+    s = s & "harvard|hess|hydrological processes|hydrology and earth system sciences|"
+    s = s & "international journal of climatology|international journal of remote sensing|"
+    s = s & "isprs journal of photogrammetry and remote sensing|jgr|journal of cleaner production|"
+    s = s & "journal of climate|journal of environmental management|"
+    s = s & "journal of geophysical research atmospheres|"
+    s = s & "journal of geophysical research earth surface|journal of glaciology|journal of hydrology|"
+    s = s & "journal of hydrology regional studies|journal of hydrometeorology|landslides|"
+    s = s & "natural hazards|natural hazards and earth system sciences|natural hazards review|nhess|"
+    s = s & "peerj|quaternary science reviews|regional environmental change|"
+    s = s & "remote sensing of environment|reviews of geophysics|sage harvard|"
+    s = s & "science of total environment|springer author date|theoretical and applied climatology|"
+    s = s & "turabian author date|water research|water resources research|weather climate and society|"
+    s = s & "world development|wrr|"
+    If InStr(s, key) > 0 Then StyleFromName = ST_AUTHOR: Exit Function
+
+    s = "|"
+    s = s & "applied sciences|atmosphere|biomed central|bmc|bmc public health|bmj|bmj open|climate|"
+    s = s & "elsevier numeric|elsevier with titles|energies|forests|geosciences|heliyon|hydrology|"
+    s = s & "ieee|ieee access|international journal of disaster risk reduction|"
+    s = s & "international journal of environmental research and public health|land|mdpi|plos|"
+    s = s & "plos biology|plos medicine|plos one|remote sensing|scientific reports|sensors|"
+    s = s & "springer basic brackets|sustainability|water|"
+    If InStr(s, key) > 0 Then StyleFromName = ST_BRACKET: Exit Function
+
+    s = "|"
+    s = s & "aaas|nlm|pnas|proceedings of national academy of sciences of united states of america|"
+    s = s & "pubmed|science|science advances|vancouver|"
+    If InStr(s, key) > 0 Then StyleFromName = ST_PAREN: Exit Function
+
+    s = "|"
+    s = s & "acs|acs nano|aip|ama|american chemical society|american institute of physics|"
+    s = s & "american medical association|cell|cell reports|current biology|"
+    s = s & "environmental science and technology|international journal of epidemiology|jama|"
+    s = s & "jama journal of american medical association|journal of american chemical society|lancet|"
+    s = s & "nature|nature climate change|nature communications|nature geoscience|nature medicine|"
+    s = s & "nature methods|nejm|new england journal of medicine|one earth|"
+    If InStr(s, key) > 0 Then StyleFromName = ST_SUPER: Exit Function
+End Function
+
+' "The APA 7th edition style" -> "apa"
+Private Function StyleKey(ByVal t As String) As String
+    Dim i As Long, ch As String, clean As String, w() As String, out As String
+
+    t = Replace(LCase$(t), "&", " and ")
+    For i = 1 To Len(t)
+        ch = Mid$(t, i, 1)
+        If (ch >= "a" And ch <= "z") Or (ch Like "#") Then clean = clean & ch Else clean = clean & " "
+    Next
+    w = Split(clean, " ")
+    For i = 0 To UBound(w)
+        Select Case w(i)
+        Case "", "the", "style", "edition", "ed", "format"
+        Case Else
+            If Not (Left$(w(i), 1) Like "#") Then out = out & " " & w(i)
+        End Select
+    Next
+    StyleKey = Mid$(out, 2)
+End Function
 
 '===========================================================================
 '  FIND AND READ THE REFERENCE LIST
@@ -572,8 +719,11 @@ Private Sub LinkOneCitation(r As Range)
 End Sub
 
 ' Numbered citations contain digits but no year-like 4-digit number
+' Numbered citations contain digits but no year
 Private Function LooksNumeric(ByVal t As String) As Boolean
     Dim i As Long, j As Long, v As Long, hasDigit As Boolean
+
+    If citeStyle = ST_AUTHOR Then Exit Function
     i = 1
     Do While i <= Len(t)
         If Mid$(t, i, 1) Like "#" Then
@@ -582,9 +732,11 @@ Private Function LooksNumeric(ByVal t As String) As Boolean
                 If Mid$(t, j, 1) Like "#" Then j = j + 1 Else Exit Do
             Loop
             hasDigit = True
-            If j - i = 4 And Not bibNumbered Then
+            If j - i = 4 Then
                 v = CLng(Mid$(t, i, 4))
-                If v >= 1500 And v <= 2199 Then Exit Function
+                If v >= 1500 And v <= 2199 Then
+                    If EntryForNumber(v) = 0 Then Exit Function      ' a year, not reference 2016
+                End If
             End If
             i = j
         Else
@@ -667,6 +819,7 @@ Private Sub LinkAuthorDate(r As Range, ByVal t As String, ByVal typed As Boolean
     Dim ctxDone As Boolean, ctxNear As Boolean, narrative As Boolean, report As Boolean
     Dim toks() As String, ents() As Long, cnt As Long
     Dim prevEnd As Long, tokStart As Long, tokEnd As Long, tokText As String, idx As Long
+    Dim nameRng As Range, nameIdx As Long
 
     ReDim toks(1 To 8): ReDim ents(1 To 8)
     parts = Split(t, ";")
@@ -707,6 +860,10 @@ Private Sub LinkAuthorDate(r As Range, ByVal t As String, ByVal typed As Boolean
 
             idx = 0
             If use.N > 0 Then idx = MatchEntry(use, yKey(y), narrative)
+            If idx > 0 And narrative And ctxNear And nameIdx = 0 Then
+                nameIdx = idx                     ' "Smith and others (2020)": link the names too
+                Set nameRng = NameRange(r, Mid$(ctxText, ctx.Pos(firstName)))
+            End If
             If idx < 0 Then
                 NoteMiss Left$(NameHint(use, narrative) & tokText, 40) & "  (fits several references)"
                 idx = 0
@@ -718,7 +875,34 @@ Private Sub LinkAuthorDate(r As Range, ByVal t As String, ByVal typed As Boolean
         Next
     Next
     LinkTokens r, toks, ents, cnt
+    If Not nameRng Is Nothing Then
+        MakeLink nameRng, nameIdx
+        linkCount = linkCount - 1                 ' names and year count as one citation
+    End If
 End Sub
+
+' The names directly in front of the citation r, without trailing spaces
+Private Function NameRange(r As Range, ByVal nm As String) As Range
+    Dim c As Range, f As Range, hit As Range, s As Long
+
+    Do While Len(nm) > 0
+        If InStr(" ,([" & ChrW(160), Right$(nm, 1)) = 0 Then Exit Do
+        nm = Left$(nm, Len(nm) - 1)
+    Loop
+    If Len(nm) < 2 Then Exit Function
+    Set c = r.Duplicate
+    c.SetRange r.Paragraphs(1).Range.Start, r.Start
+    s = c.Start
+    Do                                            ' the last place where they occur
+        Set f = FindIn(c, s, nm)
+        If f Is Nothing Then Exit Do
+        If f.End <= s Then Exit Do
+        Set hit = f
+        s = f.End
+    Loop
+    If hit Is Nothing Then Exit Function
+    If Not IsManaged(hit) Then Set NameRange = hit
+End Function
 
 ' For the message: "(2020)" alone would not say which citation is meant
 Private Function NameHint(c As CiteNames, ByVal narrative As Boolean) As String
@@ -761,7 +945,7 @@ Private Function MatchEntry(c As CiteNames, ByVal yearKey As String, ByVal narra
         End If
         If ok Then
             idx = BestEntry(c, s, yearKey)
-            If idx <> 0 Then MatchEntry = idx: Exit Function
+            If idx <> 0 Then firstName = s: MatchEntry = idx: Exit Function
         End If
     Next
 End Function
@@ -1004,7 +1188,7 @@ End Function
 ' to the end of s are kept: "As Lee showed, Smith and Kim" -> Smith, Kim
 Private Sub GetNames(ByVal s As String, c As CiteNames, ByVal tail As Boolean)
     Dim i As Long, ch As String, w As String, lw As String
-    Dim how As Long, part As String, prevWord As String
+    Dim how As Long, part As String, prevWord As String, partPos As Long
 
     c.N = 0: c.EtAl = False
     how = HOW_FIRST
@@ -1012,6 +1196,7 @@ Private Sub GetNames(ByVal s As String, c As CiteNames, ByVal tail As Boolean)
     For i = 1 To Len(s)
         ch = Mid$(s, i, 1)
         If IsLetter(ch) Or ((ch = "'" Or ch = "-") And Len(w) > 0) Then
+            If Len(w) = 0 And Len(part) = 0 Then partPos = i
             w = w & ch
         Else
             Do While Right$(w, 1) = "'" Or Right$(w, 1) = "-"
@@ -1036,6 +1221,7 @@ Private Sub GetNames(ByVal s As String, c As CiteNames, ByVal tail As Boolean)
                     c.N = c.N + 1
                     c.Nm(c.N) = part & w
                     c.How(c.N) = how
+                    c.Pos(c.N) = partPos
                     If c.N = 1 Then c.How(1) = HOW_FIRST
                     how = HOW_NEXT: part = ""
                 Else
@@ -1097,6 +1283,7 @@ Private Function ContextNames(r As Range, ctx As CiteNames) As Boolean
     c.SetRange s, r.Start
     t = c.Text
     If s > r.Paragraphs(1).Range.Start Then t = Mid$(t, InStr(t, " ") + 1)   ' cut-off word
+    ctxText = t
     ContextNames = NamesBefore(t, ctx)
 End Function
 
@@ -1112,6 +1299,7 @@ Private Function NamesBefore(ByVal t As String, ctx As CiteNames) As Boolean
     For k = 1 To all.N
         ctx.Nm(k) = all.Nm(all.N - k + 1)
         ctx.How(k) = HOW_WORD
+        ctx.Pos(k) = all.Pos(all.N - k + 1)
     Next
     ctx.N = all.N
 End Function
@@ -1127,16 +1315,32 @@ End Function
 '===========================================================================
 '  CITATIONS TYPED AS PLAIN TEXT (no reference manager fields)
 '===========================================================================
+' managed = the document also has reference-manager citations. Then only clear
+' forms are tried, unless the user named the style.
 Private Function LinkTypedCitations(bibRng As Range, ByVal managed As Boolean) As Long
     Dim cnt As Long
-    If bibNumbered Then
-        cnt = RunTyped("\[*\]", False, 1, bibRng)               ' [1], [2-4], [4, p. 12]
-        ' plain superscripts and brackets are too vague if a reference manager is in use
-        If cnt = 0 And Not managed Then cnt = RunTyped("", True, 2, bibRng)
-    Else
+
+    Select Case citeStyle
+    Case ST_AUTHOR
         cnt = RunTyped("\(*\)", False, 3, bibRng)               ' (Smith, 2020)
-        If cnt = 0 And Not managed Then cnt = RunTyped("\[*\]", False, 1, bibRng)
-    End If
+    Case ST_BRACKET
+        cnt = RunTyped("\[*\]", False, 1, bibRng)               ' [1], [2-4], [4, p. 12]
+    Case ST_PAREN
+        cnt = RunTyped("\(*\)", False, 4, bibRng)               ' (1), (2-4)
+        If cnt = 0 Then cnt = RunTyped("\[*\]", False, 1, bibRng)
+    Case ST_SUPER
+        cnt = RunTyped("", True, 2, bibRng)
+    Case Else
+        If bibNumbered Then cnt = RunTyped("\[*\]", False, 1, bibRng)
+        If cnt = 0 Then cnt = RunTyped("\(*\)", False, 3, bibRng)
+        If cnt = 0 And Not managed Then
+            If bibNumbered Then
+                cnt = RunTyped("", True, 2, bibRng)
+            Else
+                cnt = RunTyped("\[*\]", False, 1, bibRng)
+            End If
+        End If
+    End Select
     LinkTypedCitations = cnt
 End Function
 
@@ -1221,9 +1425,9 @@ Private Function TypedOk(f As Range, ByVal kind As Long, bibRng As Range) As Boo
         Exit Function
     End If
 
-    If kind = 1 Then inner = Mid$(t, 2, Len(t) - 2) Else inner = t
+    If kind = 2 Then inner = t Else inner = Mid$(t, 2, Len(t) - 2)
     If Len(inner) = 0 Or Len(inner) > 60 Then Exit Function
-    If Not NumberListOk(inner, kind = 1) Then Exit Function
+    If Not NumberListOk(inner, kind <> 2) Then Exit Function
     If IsManaged(f) Then Exit Function
 
     If kind = 2 Then                                   ' superscript: not footnote marks or 10^3
@@ -1318,7 +1522,7 @@ Private Sub MakeLink(rng As Range, ByVal idx As Long)
     ul = rng.Font.Underline
     If SHOW_TOOLTIP Then tip = TipText(bib(idx).Raw)
     Set hl = gDoc.Hyperlinks.Add(Anchor:=rng, Address:="", SubAddress:=bib(idx).Bm, ScreenTip:=tip)
-    If KEEP_ORIGINAL_LOOK Then
+    If keepLook Then
         If col <> wdUndefined Then hl.Range.Font.Color = col
         If ul <> wdUndefined Then hl.Range.Font.Underline = ul
     End If
